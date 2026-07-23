@@ -1,0 +1,4 @@
+@PACKAGE_INIT@
+
+include("${CMAKE_CURRENT_LIST_DIR}/ev1wlTargets.cmake")
+check_required_components(ev1wl)
