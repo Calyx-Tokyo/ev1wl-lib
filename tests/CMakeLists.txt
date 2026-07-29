@@ -1,18 +1,20 @@
-include(FetchContent)
-FetchContent_Declare(
-  googletest
-  URL https://github.com/google/googletest/archive/refs/tags/v1.14.0.zip
-  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-)
-set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(googletest)
+add_executable(ev1wl_protocol_tests test_protocol.cpp)
+target_link_libraries(ev1wl_protocol_tests PRIVATE ev1wl::protocol ev1wl::session)
+add_test(NAME ev1wl_protocol_tests COMMAND ev1wl_protocol_tests)
 
-add_executable(ev1wl_tests
-  test_protocol.cpp
-  test_midi_wire.cpp
-  test_smf.cpp
-)
-target_link_libraries(ev1wl_tests PRIVATE ev1wl GTest::gtest_main)
+add_executable(ev1wl_midi_wire_tests test_midi_wire.cpp)
+target_link_libraries(ev1wl_midi_wire_tests PRIVATE ev1wl::protocol)
+add_test(NAME ev1wl_midi_wire_tests COMMAND ev1wl_midi_wire_tests)
 
-include(GoogleTest)
-gtest_discover_tests(ev1wl_tests)
+add_executable(ev1wl_smf_tests test_smf.cpp)
+target_link_libraries(ev1wl_smf_tests PRIVATE ev1wl::firmware_validation)
+add_test(NAME ev1wl_smf_tests COMMAND ev1wl_smf_tests)
+
+foreach(target ev1wl_protocol_tests ev1wl_midi_wire_tests ev1wl_smf_tests)
+  target_compile_features(${target} PRIVATE cxx_std_17)
+  if(MSVC)
+    target_compile_options(${target} PRIVATE /W4 /permissive- /utf-8)
+  else()
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+endforeach()

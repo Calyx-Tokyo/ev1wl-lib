@@ -32,4 +32,12 @@ namespace ev1wl {
 [[nodiscard]] const std::vector<Parameter>& parametersForBlock(
     std::string_view block_key);
 
+[[nodiscard]] const Parameter* findParameter(std::string_view block_key,
+                                             std::string_view parameter_key);
+
+/// Rejects missing/unknown blocks and parameters as well as out-of-range
+/// values. A writable snapshot is intentionally complete: partial writes are
+/// represented by diffing two complete snapshots, never by assuming defaults.
+[[nodiscard]] Status validateConfigValues(const ConfigValues& values);
+
 }  // namespace ev1wl

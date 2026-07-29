@@ -1,54 +1,71 @@
 # ev1wl-lib
 
-C++17 static library for **EV-1-WL** Roland SysEx protocol helpers: RQ1/DT1, parameter tables, BLE MIDI wire decode, and SMF parse/validate.
+`ev1wl-lib` is a dependency-free C++17 library for the BOSS/Roland EV-1-WL
+configuration protocol. It provides strict Roland RQ1/DT1 codecs, complete
+parameter definitions, streaming USB/BLE-MIDI parsing, a fail-closed session,
+and read-only firmware-file validation.
 
-Ported from [EV1WL-Editer](https://github.com/) `ev1wl/lib/protocol.py` and `smf.py`. **No transport, session, or UI.**
+The project does not contain a GUI, firmware sender, BlueZ implementation, or
+USB-MIDI backend. Platform applications implement `ev1wl::IMidiTransport` and
+run the synchronous `ev1wl::Session` on their own worker.
 
-## Build
+## Targets
 
-Requires CMake 3.20+ and a C++17 compiler.
+| CMake target | Responsibility |
+| --- | --- |
+| `ev1wl::protocol` | RQ1/DT1, parameters, USB/BLE-MIDI codec |
+| `ev1wl::session` | identity, editor-mode lifecycle, read/diff/write/verify |
+| `ev1wl::firmware_validation` | bounded SMF parse and reference-file validation |
+| `ev1wl::ev1wl` | aggregate of all targets |
+
+## Build and test
+
+The default build performs no network access and does not build tests or
+examples unless explicitly requested.
 
 ```bash
-cmake -B build -S .
+cmake -S . -B build \
+  -DEV1WL_BUILD_TESTS=ON \
+  -DEV1WL_BUILD_EXAMPLES=ON
 cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-Optional:
+## Install and consume
 
 ```bash
-cmake -B build -S . -DEV1WL_BUILD_EXAMPLES=ON -DBUILD_TESTING=ON
-cmake --build build
-./build/examples/build_identity   # or build\examples\Debug\build_identity.exe on MSVC
+cmake --install build --prefix /your/prefix
 ```
 
-## Consume from another project
-
 ```cmake
-find_package(ev1wl CONFIG REQUIRED)
-target_link_libraries(your_app PRIVATE ev1wl::ev1wl)
+find_package(ev1wl 0.2 CONFIG REQUIRED)
+target_link_libraries(your_app PRIVATE ev1wl::session)
 ```
 
 ```cpp
-#include "ev1wl/ev1wl.hpp"
+#include <ev1wl/ev1wl.hpp>
 
-auto msg = ev1wl::buildRq1(ev1wl::kVersionAddress, 3);
+auto request = ev1wl::buildRq1(ev1wl::kVersionAddress, 3);
 ```
 
-## Scope
+## Configuration safety
 
-| Included | Not included (later) |
-|----------|----------------------|
-| Roland SysEx RQ1/DT1 + checksum | BLE/USB transport |
-| Parameter definitions, defaults, clamp, block addresses | `Ev1wlSession` |
-| BLE MIDI wire split / SysEx decoder | UI / Qt |
-| SMF parse + firmware update-set validation | Device discovery types |
+- A writable configuration must contain every known block and parameter.
+- Session operations are single-flight and reject concurrent calls.
+- Each write begins with a full read, writes changed fields only, and reads
+  every written address back before reporting success.
+- Editor communication mode is exited on success, failure, and cancellation.
+- Transport-open, identity, checksum, range, timeout, and verification errors
+  fail closed; defaults are never substituted for missing device data.
+- Automatic connection-time or preset-time writes are intentionally absent.
 
-Patch JSON dict helpers are intentionally omitted in this phase.
+## Protocol provenance
 
-## Layout
+The v0.2 constants and fixtures were ported from the Calyx Tokyo
+`EV1WL-Editer` reference implementation. They are not represented as an
+official Roland MIDI implementation chart and were not accepted against
+physical hardware as part of v0.2. See [protocol evidence](docs/protocol-evidence.md).
 
-- `include/ev1wl/` — public headers
-- `src/` — implementation (`detail/sha256.hpp` is internal)
-- `tests/` — GoogleTest (FetchContent)
-- `examples/build_identity.cpp` — minimal RQ1/Identity sample
+## License
+
+MIT. See [LICENSE](LICENSE).

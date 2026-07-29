@@ -142,7 +142,74 @@ const std::vector<Parameter>& parametersForBlock(std::string_view block_key) {
   if (block_key == "Total") {
     return totalParameters();
   }
+  if (midiBlocks().find(std::string(block_key)) == midiBlocks().end()) {
+    throw std::invalid_argument("unknown MIDI block: " + std::string(block_key));
+  }
   return midiParameters();
+}
+
+const Parameter* findParameter(std::string_view block_key,
+                               std::string_view parameter_key) {
+  try {
+    const auto& parameters = parametersForBlock(block_key);
+    const auto found = std::find_if(
+        parameters.begin(), parameters.end(), [parameter_key](const Parameter& parameter) {
+          return parameter.key == parameter_key;
+        });
+    return found == parameters.end() ? nullptr : &*found;
+  } catch (const std::invalid_argument&) {
+    return nullptr;
+  }
+}
+
+Status validateConfigValues(const ConfigValues& values) {
+  if (values.size() != allBlocks().size()) {
+    return Status::failure(ErrorCode::invalid_argument,
+                           "configuration must contain every EV-1-WL block");
+  }
+  for (const std::string_view block : allBlocks()) {
+    const auto block_it = values.find(std::string(block));
+    if (block_it == values.end()) {
+      return Status::failure(ErrorCode::invalid_argument,
+                             "missing configuration block: " + std::string(block));
+    }
+    const auto& definitions = parametersForBlock(block);
+    if (block_it->second.size() != definitions.size()) {
+      return Status::failure(ErrorCode::invalid_argument,
+                             "configuration block is incomplete: " +
+                                 std::string(block));
+    }
+    for (const auto& definition : definitions) {
+      const auto value_it = block_it->second.find(definition.key);
+      if (value_it == block_it->second.end()) {
+        return Status::failure(ErrorCode::invalid_argument,
+                               "missing parameter: " + std::string(block) + "/" +
+                                   definition.key);
+      }
+      if (value_it->second < definition.minimum ||
+          value_it->second > definition.maximum) {
+        return Status::failure(ErrorCode::invalid_argument,
+                               "parameter out of range: " + std::string(block) + "/" +
+                                   definition.key);
+      }
+    }
+    for (const auto& [key, value] : block_it->second) {
+      (void)value;
+      if (findParameter(block, key) == nullptr) {
+        return Status::failure(ErrorCode::invalid_argument,
+                               "unknown parameter: " + std::string(block) + "/" + key);
+      }
+    }
+  }
+  for (const auto& [block, parameters] : values) {
+    (void)parameters;
+    if (std::find(allBlocks().begin(), allBlocks().end(), block) ==
+        allBlocks().end()) {
+      return Status::failure(ErrorCode::invalid_argument,
+                             "unknown configuration block: " + block);
+    }
+  }
+  return Status::success();
 }
 
 }  // namespace ev1wl

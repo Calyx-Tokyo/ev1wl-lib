@@ -176,7 +176,10 @@ inline std::string sha256FileHex(const std::string& path) {
     return {};
   }
   Sha256Ctx ctx;
-  std::array<char, 1024 * 1024> buf{};
+  // Keep large file I/O storage off the thread stack. MSVC test executables
+  // commonly use a 1 MiB stack, so the former 1 MiB std::array could overflow
+  // before the first read.
+  std::vector<char> buf(64U * 1024U);
   while (in) {
     in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
     const auto n = static_cast<std::size_t>(in.gcount());

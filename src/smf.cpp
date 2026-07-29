@@ -3,6 +3,7 @@
 #include "detail/sha256.hpp"
 
 #include <algorithm>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <optional>
@@ -12,6 +13,10 @@
 
 namespace ev1wl {
 namespace {
+
+constexpr std::uintmax_t kMaximumSmfFileBytes = 32U * 1024U * 1024U;
+constexpr int kMaximumTrackCount = 256;
+constexpr std::size_t kMaximumEvents = 1'000'000;
 
 std::string basenameOf(const std::string& path) {
   const auto pos = path.find_last_of("/\\");
@@ -37,12 +42,27 @@ std::string joinPath(const std::string& folder, const std::string& filename) {
 }
 
 std::vector<std::uint8_t> readFileBytes(const std::string& path) {
+  std::error_code file_error;
+  const std::uintmax_t expected_size =
+      std::filesystem::file_size(path, file_error);
+  if (file_error) {
+    throw SmfParseError("cannot stat file: " + path);
+  }
+  if (expected_size > kMaximumSmfFileBytes) {
+    throw SmfParseError("SMF exceeds 32 MiB safety limit: " + path);
+  }
   std::ifstream in(path, std::ios::binary);
   if (!in) {
     throw SmfParseError("cannot open file: " + path);
   }
-  return std::vector<std::uint8_t>((std::istreambuf_iterator<char>(in)),
-                                   std::istreambuf_iterator<char>());
+  std::vector<std::uint8_t> bytes;
+  bytes.reserve(static_cast<std::size_t>(expected_size));
+  bytes.assign(std::istreambuf_iterator<char>(in),
+               std::istreambuf_iterator<char>());
+  if (bytes.size() != expected_size) {
+    throw SmfParseError("SMF changed while being read: " + path);
+  }
+  return bytes;
 }
 
 std::pair<int, std::size_t> readVlq(const std::vector<std::uint8_t>& data,
@@ -88,7 +108,12 @@ int fileSize(const std::string& path) {
   if (!in) {
     return 0;
   }
-  return static_cast<int>(in.tellg());
+  const std::streampos size = in.tellg();
+  if (size < 0 || static_cast<std::uintmax_t>(size) >
+                      static_cast<std::uintmax_t>(std::numeric_limits<int>::max())) {
+    return 0;
+  }
+  return static_cast<int>(size);
 }
 
 }  // namespace
@@ -148,23 +173,33 @@ SmfFile parseSmfFile(const std::string& path) {
   const int format_type = readBe16(data, 8);
   const int track_count = readBe16(data, 10);
   const int division = readBe16(data, 12);
+  if (format_type > 1) {
+    throw SmfParseError(name + ": only SMF format 0 and 1 are supported");
+  }
   if ((division & 0x8000) != 0) {
     throw SmfParseError(name + ": SMPTE time division is not supported");
   }
+  if (division == 0) {
+    throw SmfParseError(name + ": zero ticks-per-quarter division");
+  }
 
-  std::size_t offset = 8 + header_len;
-  if (track_count < 1) {
-    throw SmfParseError(name + ": no MIDI tracks");
+  if (header_len > data.size() - 8U) {
+    throw SmfParseError(name + ": truncated MThd chunk");
+  }
+  std::size_t offset = 8U + static_cast<std::size_t>(header_len);
+  if (track_count < 1 || track_count > kMaximumTrackCount) {
+    throw SmfParseError(name + ": invalid MIDI track count");
   }
 
   int tempo_us_per_quarter = 500000;
   int current_tempo = tempo_us_per_quarter;
-  int absolute_ticks = 0;
   std::vector<std::string> text_events;
   std::vector<SysexEvent> sysex_events;
+  std::size_t event_count = 0;
 
   for (int track_index = 0; track_index < track_count; ++track_index) {
     (void)track_index;
+    int absolute_ticks = 0;
     if (offset + 8 > data.size() || data[offset] != 'M' ||
         data[offset + 1] != 'T' || data[offset + 2] != 'r' ||
         data[offset + 3] != 'k') {
@@ -172,13 +207,16 @@ SmfFile parseSmfFile(const std::string& path) {
     }
     const std::uint32_t track_len = readBe32(data, offset + 4);
     offset += 8;
-    const std::size_t track_end = offset + track_len;
-    if (track_end > data.size()) {
+    if (track_len > data.size() - offset) {
       throw SmfParseError(name + ": truncated MTrk chunk");
     }
+    const std::size_t track_end = offset + static_cast<std::size_t>(track_len);
 
     std::optional<std::uint8_t> running_status;
     while (offset < track_end) {
+      if (++event_count > kMaximumEvents) {
+        throw SmfParseError(name + ": event count exceeds safety limit");
+      }
       int delta_ticks = 0;
       std::tie(delta_ticks, offset) = readVlq(data, offset);
       const double delay_ms =
@@ -204,13 +242,14 @@ SmfFile parseSmfFile(const std::string& path) {
       }
 
       if (status == 0xFF) {
+        running_status.reset();
         if (offset >= track_end) {
           throw SmfParseError(name + ": truncated meta event");
         }
         const std::uint8_t meta_type = data[offset++];
         int length = 0;
         std::tie(length, offset) = readVlq(data, offset);
-        if (offset + static_cast<std::size_t>(length) > track_end) {
+        if (length < 0 || static_cast<std::size_t>(length) > track_end - offset) {
           throw SmfParseError(name + ": truncated meta payload");
         }
         const std::vector<std::uint8_t> payload(
@@ -234,7 +273,7 @@ SmfFile parseSmfFile(const std::string& path) {
       if (status == 0xF0 || status == 0xF7) {
         int length = 0;
         std::tie(length, offset) = readVlq(data, offset);
-        if (offset + static_cast<std::size_t>(length) > track_end) {
+        if (length < 0 || static_cast<std::size_t>(length) > track_end - offset) {
           throw SmfParseError(name + ": truncated SysEx payload");
         }
         std::vector<std::uint8_t> midi_bytes;
@@ -269,26 +308,11 @@ SmfFile parseSmfFile(const std::string& path) {
         }
       } else {
         data_len = (status >= 0xC0 && status <= 0xDF) ? 1 : 2;
-        // If running status was used, the status byte was not consumed from
-        // data[offset-1] path — Python checks data[offset - 1] < 0x80.
-        // When running status applies, we did not increment offset past a
-        // status byte, so data[offset] is the first data byte (< 0x80).
-        // The Python code: after possibly using running status without
-        // consuming a byte, offset still points at first data. Then:
-        //   if data[offset - 1] < 0x80: data_len -= 1
-        // When running status: we didn't ++offset, so data[offset-1] is the
-        // previous event's last byte OR the VLQ last byte — actually when
-        // status < 0x80 originally, we keep offset pointing at that data
-        // byte, and data[offset-1] is whatever came before (often VLQ).
-        // Matching Python exactly:
-        if (offset >= 1 && data[offset - 1] < 0x80) {
-          data_len -= 1;
-        }
       }
-      offset += static_cast<std::size_t>(data_len);
-      if (offset > track_end) {
+      if (data_len < 0 || static_cast<std::size_t>(data_len) > track_end - offset) {
         throw SmfParseError(name + ": truncated MIDI event");
       }
+      offset += static_cast<std::size_t>(data_len);
     }
 
     offset = track_end;
@@ -370,7 +394,11 @@ std::vector<UpdateFileStatus> validateUpdateSetDetailed(
   for (const auto& [filename, expected] : expectedUpdateFiles()) {
     const std::string path = joinPath(folder, filename);
     if (!fileExists(path)) {
-      results.push_back(UpdateFileStatus{filename, false});
+      UpdateFileStatus status;
+      status.filename = filename;
+      status.found = false;
+      status.error = "file not found";
+      results.push_back(std::move(status));
       continue;
     }
 
