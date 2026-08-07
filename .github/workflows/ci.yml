@@ -1,0 +1,51 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >-
+          cmake -S . -B build
+          -DEV1WL_BUILD_TESTS=ON
+          -DEV1WL_BUILD_EXAMPLES=ON
+          -DCMAKE_BUILD_TYPE=Debug
+      - name: Build
+        run: cmake --build build --config Debug --parallel
+      - name: Test
+        run: ctest --test-dir build -C Debug --output-on-failure
+      - name: Install
+        run: cmake --install build --config Debug --prefix "${{ runner.temp }}/ev1wl-install"
+      - name: Configure installed-package consumer
+        run: >-
+          cmake -S tests/consumer -B consumer-build
+          -DCMAKE_PREFIX_PATH="${{ runner.temp }}/ev1wl-install"
+          -DCMAKE_BUILD_TYPE=Debug
+      - name: Build installed-package consumer
+        run: cmake --build consumer-build --config Debug --parallel
+
+  sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure ASan and UBSan
+        run: >-
+          cmake -S . -B build-sanitized
+          -DEV1WL_BUILD_TESTS=ON
+          -DEV1WL_BUILD_EXAMPLES=OFF
+          -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+      - name: Build
+        run: cmake --build build-sanitized --parallel
+      - name: Test
+        run: ctest --test-dir build-sanitized --output-on-failure

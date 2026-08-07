@@ -1,0 +1,2 @@
+add_executable(ev1wl_build_identity build_identity.cpp)
+target_link_libraries(ev1wl_build_identity PRIVATE ev1wl::protocol)

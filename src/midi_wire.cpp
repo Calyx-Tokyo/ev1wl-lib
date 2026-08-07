@@ -1,113 +1,290 @@
 #include "ev1wl/midi_wire.hpp"
 
-#include <cstddef>
-#include <optional>
+#include <algorithm>
+#include <stdexcept>
 
 namespace ev1wl {
+namespace {
+
+Bytes bleTimestamp(std::uint16_t timestamp_ms) {
+  const std::uint16_t timestamp = timestamp_ms & 0x1FFFU;
+  return {static_cast<std::uint8_t>(0x80U | ((timestamp >> 7U) & 0x3FU)),
+          static_cast<std::uint8_t>(0x80U | (timestamp & 0x7FU))};
+}
+
+}  // namespace
+
+MidiStreamDecoder::MidiStreamDecoder(std::size_t maximum_message_size)
+    : maximum_message_size_(maximum_message_size) {
+  if (maximum_message_size_ < 3) {
+    throw std::invalid_argument("maximum MIDI message size must be at least 3");
+  }
+}
+
+int MidiStreamDecoder::dataLength(std::uint8_t status) noexcept {
+  if (status >= 0x80 && status <= 0xEF) {
+    const std::uint8_t family = status & 0xF0U;
+    return family == 0xC0 || family == 0xD0 ? 1 : 2;
+  }
+  switch (status) {
+    case 0xF1:
+    case 0xF3:
+      return 1;
+    case 0xF2:
+      return 2;
+    case 0xF6:
+    case 0xF8:
+    case 0xF9:
+    case 0xFA:
+    case 0xFB:
+    case 0xFC:
+    case 0xFD:
+    case 0xFE:
+    case 0xFF:
+      return 0;
+    default:
+      return -1;
+  }
+}
+
+bool MidiStreamDecoder::looksLikeCompleteStatus(const Bytes& bytes,
+                                                std::size_t offset) const noexcept {
+  if (offset >= bytes.size()) {
+    return false;
+  }
+  const std::uint8_t status = bytes[offset];
+  if (status == 0xF0 || status == 0xF7) {
+    return true;
+  }
+  const int length = dataLength(status);
+  if (length < 0 || offset + 1U + static_cast<std::size_t>(length) > bytes.size()) {
+    return false;
+  }
+  for (int index = 0; index < length; ++index) {
+    if ((bytes[offset + 1U + static_cast<std::size_t>(index)] & 0x80U) != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void MidiStreamDecoder::processByte(std::uint8_t byte,
+                                    std::vector<Bytes>& messages) {
+  if (byte >= 0xF8) {
+    messages.push_back({byte});
+    return;
+  }
+
+  if (in_sysex_) {
+    if (byte == 0xF7) {
+      sysex_.push_back(byte);
+      messages.push_back(sysex_);
+      sysex_.clear();
+      in_sysex_ = false;
+      return;
+    }
+    if ((byte & 0x80U) != 0) {
+      sysex_.clear();
+      in_sysex_ = false;
+      throw std::invalid_argument("unexpected status inside SysEx stream");
+    }
+    if (sysex_.size() >= maximum_message_size_) {
+      sysex_.clear();
+      in_sysex_ = false;
+      throw std::length_error("SysEx message exceeds configured limit");
+    }
+    sysex_.push_back(byte);
+    return;
+  }
+
+  if ((byte & 0x80U) != 0) {
+    if (byte == 0xF0) {
+      sysex_ = {byte};
+      in_sysex_ = true;
+      current_.clear();
+      expected_data_ = 0;
+      running_status_ = 0;
+      return;
+    }
+    const int length = dataLength(byte);
+    if (length < 0) {
+      throw std::invalid_argument("unsupported or stray MIDI status byte");
+    }
+    current_ = {byte};
+    expected_data_ = length;
+    if (byte < 0xF0) {
+      running_status_ = byte;
+    } else {
+      running_status_ = 0;
+    }
+    if (expected_data_ == 0) {
+      messages.push_back(current_);
+      current_.clear();
+    }
+    return;
+  }
+
+  if (expected_data_ == 0) {
+    if (running_status_ == 0) {
+      throw std::invalid_argument("MIDI data byte without status");
+    }
+    current_ = {running_status_};
+    expected_data_ = dataLength(running_status_);
+  }
+  current_.push_back(byte);
+  --expected_data_;
+  if (expected_data_ == 0) {
+    messages.push_back(current_);
+    current_.clear();
+  }
+}
+
+std::vector<Bytes> MidiStreamDecoder::feedUsb(const Bytes& bytes) {
+  std::vector<Bytes> messages;
+  for (const std::uint8_t byte : bytes) {
+    processByte(byte, messages);
+  }
+  return messages;
+}
+
+std::vector<Bytes> MidiStreamDecoder::feedBle(const Bytes& packet) {
+  if (packet.size() < 2 || (packet.front() & 0x80U) == 0) {
+    throw std::invalid_argument("BLE-MIDI packet is missing its header");
+  }
+
+  std::vector<Bytes> messages;
+  bool timestamp_expected = true;
+  for (std::size_t index = 1; index < packet.size(); ++index) {
+    const std::uint8_t byte = packet[index];
+    if (in_sysex_) {
+      if (byte == 0xF7) {
+        processByte(byte, messages);
+        timestamp_expected = true;
+      } else if ((byte & 0x80U) != 0) {
+        // SysEx payload is seven-bit. Any other high-bit byte in a BLE-MIDI
+        // SysEx fragment is a timestamp and must not reach the MIDI parser.
+        continue;
+      } else {
+        processByte(byte, messages);
+      }
+      continue;
+    }
+
+    if (timestamp_expected && (byte & 0x80U) != 0 &&
+        !looksLikeCompleteStatus(packet, index)) {
+      timestamp_expected = false;
+      continue;
+    }
+
+    const std::size_t before = messages.size();
+    processByte(byte, messages);
+    if (messages.size() != before) {
+      timestamp_expected = true;
+    } else if (byte == 0xF0 || expected_data_ > 0) {
+      timestamp_expected = false;
+    }
+  }
+  return messages;
+}
+
+void MidiStreamDecoder::reset() noexcept {
+  current_.clear();
+  sysex_.clear();
+  running_status_ = 0;
+  expected_data_ = 0;
+  in_sysex_ = false;
+}
 
 std::vector<Bytes> extractMidiMessagesFromWireBuffer(const Bytes& data) {
   if (data.empty()) {
     return {};
   }
+  MidiStreamDecoder decoder;
+  if (data.size() >= 2 && data.front() != 0xF0 &&
+      (data.front() & 0x80U) != 0 && (data[1] & 0x80U) != 0) {
+    return decoder.feedBle(data);
+  }
+  return decoder.feedUsb(data);
+}
 
-  std::vector<Bytes> messages;
-  std::size_t i = 0;
-  const std::size_t n = data.size();
+std::vector<Bytes> buildBleMidiPackets(const Bytes& midi_message,
+                                       std::uint16_t timestamp_ms,
+                                       std::size_t maximum_packet_size) {
+  if (midi_message.empty()) {
+    throw std::invalid_argument("MIDI message must not be empty");
+  }
+  if (maximum_packet_size < 3) {
+    throw std::invalid_argument("BLE-MIDI packet size must be at least 3");
+  }
+  if (midi_message.size() > kDefaultMaximumMidiMessageSize) {
+    throw std::length_error("MIDI message exceeds BLE encoder limit");
+  }
+  const Bytes timestamp = bleTimestamp(timestamp_ms);
+  const std::uint8_t header = timestamp.front();
+  const std::uint8_t low = timestamp.back();
 
-  while (i < n) {
-    const std::uint8_t b = data[i];
-
-    if (b == 0xF0) {
-      const std::size_t start = i;
-      ++i;
-      while (i < n && data[i] != 0xF7) {
-        ++i;
-      }
-      if (i < n) {
-        ++i;
-      }
-      messages.emplace_back(data.begin() + static_cast<std::ptrdiff_t>(start),
-                            data.begin() + static_cast<std::ptrdiff_t>(i));
-      continue;
+  if (midi_message.front() == 0xF0) {
+    if (midi_message.back() != 0xF7) {
+      throw std::invalid_argument("SysEx message must terminate with F7");
     }
-
-    if (b >= 0xF8) {
-      messages.push_back({data[i]});
-      ++i;
-      continue;
-    }
-
-    if (b < 0x80) {
-      ++i;
-      continue;
-    }
-
-    const std::uint8_t status = b;
-    const std::uint8_t hi = static_cast<std::uint8_t>(status & 0xF0);
-    if (hi == 0x80 || hi == 0x90 || hi == 0xA0 || hi == 0xB0 || hi == 0xE0) {
-      if (i + 3 <= n && data[i + 1] < 0x80 && data[i + 2] < 0x80) {
-        messages.emplace_back(data.begin() + static_cast<std::ptrdiff_t>(i),
-                              data.begin() + static_cast<std::ptrdiff_t>(i + 3));
-        i += 3;
-        continue;
+    const std::size_t body_size = midi_message.size() - 1;
+    std::vector<Bytes> packets;
+    std::size_t offset = 0;
+    while (offset < body_size) {
+      Bytes packet{header};
+      if (offset == 0) {
+        packet.push_back(low);
       }
-    } else if (hi == 0xC0 || hi == 0xD0) {
-      if (i + 2 <= n && data[i + 1] < 0x80) {
-        messages.emplace_back(data.begin() + static_cast<std::ptrdiff_t>(i),
-                              data.begin() + static_cast<std::ptrdiff_t>(i + 2));
-        i += 2;
-        continue;
+      const std::size_t available = maximum_packet_size - packet.size();
+      const bool final_packet =
+          available >= 2 && body_size - offset <= available - 2;
+      const std::size_t reserved_tail = final_packet ? 2U : 0U;
+      const std::size_t capacity = maximum_packet_size - packet.size() - reserved_tail;
+      const std::size_t take = std::min(capacity, body_size - offset);
+      if (take == 0) {
+        throw std::invalid_argument("BLE-MIDI packet size cannot encode SysEx");
       }
+      packet.insert(packet.end(), midi_message.begin() +
+                                      static_cast<std::ptrdiff_t>(offset),
+                    midi_message.begin() +
+                        static_cast<std::ptrdiff_t>(offset + take));
+      offset += take;
+      if (offset == body_size) {
+        packet.push_back(low);
+        packet.push_back(0xF7);
+      }
+      packets.push_back(std::move(packet));
     }
-
-    ++i;
+    return packets;
   }
 
-  return messages;
+  if (midi_message.front() < 0x80) {
+    throw std::invalid_argument("MIDI message must begin with a status byte");
+  }
+  const std::size_t payload_capacity = maximum_packet_size - timestamp.size();
+  std::vector<Bytes> packets;
+  for (std::size_t offset = 0; offset < midi_message.size();
+       offset += payload_capacity) {
+    Bytes packet = timestamp;
+    const std::size_t take =
+        std::min(payload_capacity, midi_message.size() - offset);
+    packet.insert(packet.end(),
+                  midi_message.begin() + static_cast<std::ptrdiff_t>(offset),
+                  midi_message.begin() +
+                      static_cast<std::ptrdiff_t>(offset + take));
+    packets.push_back(std::move(packet));
+  }
+  return packets;
 }
 
 std::vector<Bytes> BleMidiSysexDecoder::feed(const Bytes& packet) {
-  if (packet.empty()) {
-    return {};
-  }
-
-  Bytes data;
-  if ((packet[0] & 0x80) != 0) {
-    data.assign(packet.begin() + 1, packet.end());
-  } else {
-    data = packet;
-  }
-
-  Bytes midi;
-  midi.reserve(data.size());
-  for (std::size_t index = 0; index < data.size(); ++index) {
-    const std::uint8_t byte = data[index];
-    const std::optional<std::uint8_t> next_byte =
-        (index + 1 < data.size())
-            ? std::optional<std::uint8_t>{data[index + 1]}
-            : std::nullopt;
-    if ((byte & 0x80) != 0 && next_byte.has_value() &&
-        (*next_byte == 0xF0 || *next_byte == 0xF7)) {
-      continue;
-    }
-    midi.push_back(byte);
-  }
-
-  std::vector<Bytes> messages;
-  for (std::uint8_t byte : midi) {
-    if (byte == 0xF0) {
-      buffer_ = {byte};
-      in_sysex_ = true;
-    } else if (in_sysex_) {
-      buffer_.push_back(byte);
-      if (byte == 0xF7) {
-        messages.push_back(buffer_);
-        buffer_.clear();
-        in_sysex_ = false;
-      }
+  std::vector<Bytes> sysex_messages;
+  for (Bytes& message : decoder_.feedBle(packet)) {
+    if (!message.empty() && message.front() == 0xF0) {
+      sysex_messages.push_back(std::move(message));
     }
   }
-  return messages;
+  return sysex_messages;
 }
 
 }  // namespace ev1wl

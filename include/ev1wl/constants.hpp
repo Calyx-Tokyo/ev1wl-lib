@@ -8,6 +8,9 @@ namespace ev1wl {
 
 inline constexpr std::uint8_t kRolandId = 0x41;
 inline constexpr std::uint8_t kDeviceId = 0x10;
+// Protocol fixture identifier supplied by the EV1WL-Editer reference project.
+// This value has not been accepted against physical hardware in ev1wl-lib
+// v0.2.0; consumers must not describe it as an official Roland specification.
 inline constexpr std::array<std::uint8_t, 5> kModelId{{0x00, 0x00, 0x00, 0x00, 0x10}};
 inline constexpr std::uint8_t kRq1 = 0x11;
 inline constexpr std::uint8_t kDt1 = 0x12;
