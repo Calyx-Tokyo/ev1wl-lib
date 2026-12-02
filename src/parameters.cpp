@@ -6,9 +6,8 @@
 #include <stdexcept>
 
 namespace ev1wl {
-namespace {
 
-const std::vector<Parameter>& totalParamsStorage() {
+const std::vector<Parameter>& totalParameters() {
   static const std::vector<Parameter> params = {
       {"midi_tx_channel", "MIDI Tx Channel", 0, 0, 15, 0},
       {"exp_sw_led_color", "EXP SW LED Color", 1, 0, 6, 5},
@@ -22,7 +21,7 @@ const std::vector<Parameter>& totalParamsStorage() {
   return params;
 }
 
-const std::vector<Parameter>& midiParamsStorage() {
+const std::vector<Parameter>& midiParameters() {
   static const std::vector<Parameter> params = {
       {"exp_off_cc", "EXP Off CC#", 0x00, 0, 127, 0},
       {"exp_off_min", "EXP Off Range Min", 0x01, 0, 127, 0},
@@ -47,12 +46,6 @@ const std::vector<Parameter>& midiParamsStorage() {
   };
   return params;
 }
-
-}  // namespace
-
-const std::vector<Parameter>& totalParameters() { return totalParamsStorage(); }
-
-const std::vector<Parameter>& midiParameters() { return midiParamsStorage(); }
 
 const std::map<std::string, MidiBlock>& midiBlocks() {
   static const std::map<std::string, MidiBlock> blocks = {
@@ -104,20 +97,13 @@ const std::vector<std::string_view>& allBlocks() {
   return blocks;
 }
 
-std::map<std::string, std::map<std::string, int>> defaults() {
-  std::map<std::string, std::map<std::string, int>> result;
-  std::map<std::string, int> total;
-  for (const auto& param : totalParameters()) {
-    total[param.key] = param.initial;
-  }
-  result["Total"] = std::move(total);
-
-  for (const auto& [block_key, _] : midiBlocks()) {
-    std::map<std::string, int> block;
-    for (const auto& param : midiParameters()) {
-      block[param.key] = param.initial;
+ConfigValues defaults() {
+  ConfigValues result;
+  for (const auto block : allBlocks()) {
+    auto& values = result[std::string(block)];
+    for (const auto& parameter : parametersForBlock(block)) {
+      values.emplace(parameter.key, parameter.initial);
     }
-    result[block_key] = std::move(block);
   }
   return result;
 }
@@ -192,21 +178,6 @@ Status validateConfigValues(const ConfigValues& values) {
                                "parameter out of range: " + std::string(block) + "/" +
                                    definition.key);
       }
-    }
-    for (const auto& [key, value] : block_it->second) {
-      (void)value;
-      if (findParameter(block, key) == nullptr) {
-        return Status::failure(ErrorCode::invalid_argument,
-                               "unknown parameter: " + std::string(block) + "/" + key);
-      }
-    }
-  }
-  for (const auto& [block, parameters] : values) {
-    (void)parameters;
-    if (std::find(allBlocks().begin(), allBlocks().end(), block) ==
-        allBlocks().end()) {
-      return Status::failure(ErrorCode::invalid_argument,
-                             "unknown configuration block: " + block);
     }
   }
   return Status::success();

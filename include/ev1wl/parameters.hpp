@@ -22,7 +22,7 @@ namespace ev1wl {
 [[nodiscard]] const std::vector<std::string_view>& allBlocks();
 
 /// Nested map: block key -> (parameter key -> value).
-[[nodiscard]] std::map<std::string, std::map<std::string, int>> defaults();
+[[nodiscard]] ConfigValues defaults();
 
 [[nodiscard]] int clampParameter(const Parameter& param, int value);
 

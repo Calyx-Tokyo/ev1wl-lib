@@ -9,6 +9,7 @@
 #include <deque>
 #include <map>
 #include <stdexcept>
+#include <utility>
 
 namespace {
 
@@ -180,6 +181,16 @@ void parameterChecks() {
   auto invalid = values;
   invalid.at("Total").at("exp_curve") = 99;
   EV1WL_CHECK(!ev1wl::validateConfigValues(invalid).ok());
+  auto wrong_key = values;
+  auto entry = wrong_key.at("USB").extract("exp_off_cc");
+  entry.key() = "unknown";
+  wrong_key.at("USB").insert(std::move(entry));
+  EV1WL_CHECK(!ev1wl::validateConfigValues(wrong_key).ok());
+  auto wrong_block = values;
+  auto block = wrong_block.extract("USB");
+  block.key() = "unknown";
+  wrong_block.insert(std::move(block));
+  EV1WL_CHECK(!ev1wl::validateConfigValues(wrong_block).ok());
 }
 
 void sessionChecks() {
